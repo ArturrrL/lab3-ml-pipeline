@@ -123,10 +123,14 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      # Архів датасету не потрапляє в кеш (кешується лише розпакований каталог) — звільняємо диск
-      - name: Remove dataset archive
-        if: always()
-        run: sudo rm -f data/*.tar.gz
+      # Контейнер (root) розпаковує датасет з правами 700 — tar у post-кроці actions/cache
+      # не зміг би його прочитати. Повертаємо власника runner; архів у кеш не потрапляє — видаляємо.
+      - name: Prepare dataset for cache
+        if: always() && steps.data-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -f data/*.tar.gz
+          sudo chown -R "$(id -u):$(id -g)" data
+          du -sh data
 
   # ───────────────────────────── 3. verify ───────────────────────────
   verify:

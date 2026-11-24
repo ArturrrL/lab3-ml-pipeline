@@ -1,0 +1,331 @@
+name: ml-pipeline
+
+# lint ──► train ──┬─► verify ────────────┬─► build-push (push у main / ручний запуск з push_image)
+#                  └─► integration-tests ─┘
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: "Кількість епох навчання"
+        default: "10"
+      push_image:
+        description: "Опублікувати образ у GHCR"
+        type: boolean
+        default: false
+      min_accuracy:
+        description: "Поріг accuracy для quality gate, %"
+        default: "90"
+
+# Новий коміт у тій самій гілці скасовує попередній запуск PR.
+# Запуски на main не скасовуються, щоб не обірвати публікацію образу посередині.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Мінімальні права за замовчуванням; ширші — лише job build-push
+permissions:
+  contents: read
+
+env:
+  # PR: коротке навчання; main: повне; ручний запуск: значення з UI
+  EPOCHS: >-
+    ${{ inputs.epochs
+        || (github.event_name == 'pull_request' && '2' || '10') }}
+  MIN_ACCURACY: >-
+    ${{ inputs.min_accuracy
+        || (github.event_name == 'pull_request' && '85' || '90') }}
+  SEED: "42"
+  DATASET_VERSION: speech_commands_v0.02
+  PYTHON_VERSION: "3.10"
+
+jobs:
+  # ───────────────────────────── 1. lint ─────────────────────────────
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Ruff
+        run: ruff check src/ scripts/ tests/
+
+      - name: Validate golden-sample list
+        run: |
+          jq -e 'length > 0' samples/expected.json
+          for f in $(jq -r 'keys[]' samples/expected.json); do test -f "samples/$f"; done
+
+  # ───────────────────────────── 2. train ────────────────────────────
+  train:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      accuracy: ${{ steps.metrics.outputs.accuracy }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Датасет (~3.4 ГБ розпакованого) кешується, щоб не завантажувати 2.3 ГБ на кожен запуск
+      - name: Restore dataset cache
+        id: data-cache
+        uses: actions/cache@v4
+        with:
+          path: data/SpeechCommands
+          key: dataset-${{ env.DATASET_VERSION }}-v1
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build trainer image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: trainer
+          load: true
+          tags: kws-trainer:ci
+          cache-from: type=gha,scope=trainer
+          cache-to: type=gha,mode=max,scope=trainer
+
+      - name: Train in container
+        run: |
+          set -o pipefail
+          mkdir -p artifacts data
+          docker run --rm --shm-size=1g \
+            -v "$PWD/data:/data" -v "$PWD/artifacts:/artifacts" \
+            kws-trainer:ci \
+            --classes yes no up down --epochs "$EPOCHS" --seed "$SEED" \
+            --out /artifacts 2>&1 | tee artifacts/train.log
+
+      - name: Model metrics
+        id: metrics
+        run: |
+          jq '{accuracy, val_accuracy, epochs, model_size_kb, train_time_s, n_train, n_test}' \
+            artifacts/metrics.json
+          echo "accuracy=$(jq .accuracy artifacts/metrics.json)" >> "$GITHUB_OUTPUT"
+          ls -la artifacts/
+
+      - name: Upload model
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: model
+          path: artifacts/
+          retention-days: 14
+          if-no-files-found: error
+
+      # Архів датасету не потрапляє в кеш (кешується лише розпакований каталог) — звільняємо диск
+      - name: Remove dataset archive
+        if: always()
+        run: sudo rm -f data/*.tar.gz
+
+  # ───────────────────────────── 3. verify ───────────────────────────
+  verify:
+    needs: train
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: model
+          path: artifacts/
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          load: true
+          tags: kws-api:ci
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,mode=max,scope=runtime
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Start service
+        run: |
+          mkdir -p metrics
+          docker image inspect kws-api:ci --format '{{.Size}}' \
+            | jq '{size_mb: (. / 1048576 * 10 | round / 10)}' > metrics/image.json
+          docker run -d --name kws -p 8000:8000 kws-api:ci
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8000/health && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Golden-sample check
+        run: |
+          python scripts/verify_model.py --url http://localhost:8000 \
+            --expected samples/expected.json --out metrics/verify.json
+
+      - name: Quality gate (accuracy)
+        run: |
+          curl -sf http://localhost:8000/model-info | jq '{accuracy, model_version, git_commit}'
+          echo "threshold: $MIN_ACCURACY"
+          curl -sf http://localhost:8000/model-info \
+            | jq -e ".accuracy >= $MIN_ACCURACY"
+
+      - name: Latency benchmark
+        run: |
+          python scripts/benchmark.py --url http://localhost:8000 \
+            --n 100 --warmup 10 --label ci --out metrics/latency.json
+
+      - name: Report
+        if: always()
+        run: |
+          mkdir -p metrics
+          docker logs kws > metrics/service.log 2>&1 || true
+          python scripts/make_report.py --metrics metrics/ \
+            --model-metrics artifacts/metrics.json \
+            --min-accuracy "$MIN_ACCURACY" --out metrics/report.md
+          cat metrics/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: metrics/
+          retention-days: 14
+
+  # ─────────────────── 3b. integration-tests (опц. 3.3) ──────────────
+  integration-tests:
+    needs: train
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: model
+          path: artifacts/
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          load: true
+          tags: kws-api:ci
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=runtime
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Start service
+        run: |
+          docker run -d --name kws -p 8000:8000 kws-api:ci
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8000/health && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Pytest
+        env:
+          API_URL: http://localhost:8000
+        run: pytest tests/ -v --junitxml=test-results/junit.xml
+
+      - name: Test summary
+        if: always()
+        run: python scripts/junit_summary.py test-results/junit.xml >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: test-results/
+          retention-days: 14
+
+  # ───────────────────────────── 4. build-push ───────────────────────
+  build-push:
+    needs: [verify, integration-tests]
+    if: github.event_name == 'push' || inputs.push_image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: model
+          path: artifacts/
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}/kws-api
+          tags: |
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+          cache-from: type=gha,scope=runtime
+          cache-to: type=gha,mode=max,scope=runtime
+
+      - name: Image summary
+        run: |
+          {
+            echo "## Опубліковано образ"
+            echo
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+            echo "Digest: \`${{ steps.build.outputs.digest }}\`"
+            echo
+            echo "\`docker pull ghcr.io/${GITHUB_REPOSITORY,,}/kws-api:sha-${GITHUB_SHA::7}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

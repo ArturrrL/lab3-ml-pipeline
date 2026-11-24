@@ -1,0 +1,22 @@
+.git
+.github
+.venv
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+data/
+SpeechCommands/
+*.ipynb
+.ipynb_checkpoints
+# artifacts/ НЕ виключаємо: runtime-образ копіює звідти model.pt.
+# Лог навчання в образ не потрібен.
+artifacts/train.log
+metrics/
+test-results/
+results/
+report/
+samples/
+tests/
+*.md
+!README.md

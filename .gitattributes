@@ -1,0 +1,4 @@
+# Однакові закінчення рядків у Linux-runner і на Windows (Dockerfile, shell-кроки, YAML)
+* text=auto eol=lf
+*.wav binary
+*.pt binary
